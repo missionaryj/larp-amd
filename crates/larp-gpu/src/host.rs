@@ -198,6 +198,15 @@ static COPY_COUNTS: [std::sync::atomic::AtomicU64; 2 * COPY_CLASSES + 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2 * COPY_CLASSES + 2];
 const COPY_LIST_COUNT: usize = 2 * COPY_CLASSES;
 const COPY_SIGNAL_COUNT: usize = 2 * COPY_CLASSES + 1;
+/// Opt-in profiling of the copy queue's CPU work: run planning, then all of
+/// `copy_send`, both in microseconds since the last frame line.
+static COPY_SEND_US: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn copy_send_profile() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUST_SUBMIT_PROFILE").is_some())
+}
 
 /// What a copy on the copy queue carries (for the counts only).
 #[derive(Clone, Copy)]
@@ -251,13 +260,32 @@ impl Spans {
             from = a;
             to = to.max(b);
         }
-        let inside: Vec<u64> = self.0.range(from..=to).map(|(&a, _)| a).collect();
-        for a in inside {
-            if let Some(b) = self.0.remove(&a) {
-                to = to.max(b);
-            }
+        // The upload path can insert thousands of spans per frame. Do not
+        // allocate a temporary vector for every insertion: remove each
+        // touching span as the upper bound grows.
+        while let Some((&a, &b)) = self.0.range(from..=to).next() {
+            self.0.remove(&a);
+            to = to.max(b);
         }
         self.0.insert(from, to);
+    }
+}
+
+#[cfg(test)]
+mod span_tests {
+    use super::Spans;
+
+    #[test]
+    fn insertion_joins_every_newly_reached_span() {
+        let mut spans = Spans::default();
+        spans.add(20, 25);
+        spans.add(30, 40);
+        spans.add(50, 60);
+        spans.add(10, 30);
+        spans.add(39, 50);
+        assert!(spans.covers(10, 60));
+        assert_eq!(spans.0.len(), 1);
+        assert!(!spans.meets(60, 70));
     }
 }
 
@@ -307,6 +335,11 @@ pub(crate) fn copy_line(frames: f64) {
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let class = |k: CopyClass| (n(c[2 * k as usize]), mb(c[2 * k as usize + 1]));
     let [h, o, t, w] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces].map(class);
+    if copy_send_profile() {
+        let [plan, total] = COPY_SEND_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames);
+        tracing::info!("copy queue per frame: heap {:.1} copies {:.2} MB; {:.1} lists; plan {:.2} ms, total {:.2} ms",
+            h.0, h.1, n(c[COPY_LIST_COUNT]), plan, total);
+    }
     tracing::debug!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
@@ -6160,8 +6193,13 @@ impl Host {
         if copies.is_empty() {
             return;
         }
+        let profiled = copy_send_profile().then(std::time::Instant::now);
         let places: Vec<(usize, u64, u64)> = copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)).collect();
-        for run in copy_runs(&places) {
+        let runs = copy_runs(&places);
+        if let Some(started) = profiled {
+            COPY_SEND_US[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        for run in runs {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -6187,6 +6225,9 @@ impl Host {
             }
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
             COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+        }
+        if let Some(started) = profiled {
+            COPY_SEND_US[1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
     }
 

@@ -55,6 +55,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::core::Interface;
 
 use crate::host::{CopyClass, CopyUp};
 use crate::shadow::Shadow;
@@ -1479,6 +1480,11 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let n = |v: u64| v as f64 / frames;
+    if std::env::var_os("RUST_SUBMIT_PROFILE").is_some() {
+        let [before, after] = COALESCED.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+        tracing::info!("fed heap uploads per frame: {:.1} queued, {:.1} copy commands after joining adjacent ranges",
+            n(before), n(after));
+    }
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let e = |event: Event| (n(c[2 * event as usize]), mb(c[2 * event as usize + 1]));
     let [w, f, r, k, t, m, p, i, l] = [
@@ -1602,6 +1608,9 @@ pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
+/// Uploads before and after joining directly adjacent copies.
+static COALESCED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
 /// to the copy queue (`Host::copy_send`), in the order queued, the staging
 /// pieces taken by `number`. The submission's queue goes behind them where
@@ -1623,17 +1632,27 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     if crate::cardzones::times() {
         lie(&queued);
     }
-    let copies: Vec<CopyUp> = queued
-        .iter()
-        .map(|q| CopyUp {
+    let mut copies: Vec<CopyUp> = Vec::with_capacity(queued.len());
+    for q in &queued {
+        if let Some(last) = copies.last_mut()
+            && last.from.as_raw() == q.buffer.as_raw()
+            && last.at.checked_add(last.len) == Some(q.at)
+            && last.offset.checked_add(last.len) == Some(q.offset)
+        {
+            last.len += q.len;
+            continue;
+        }
+        copies.push(CopyUp {
             class: CopyClass::Heap,
             to: buffer.clone(),
             from: q.buffer.clone(),
             offset: q.offset,
             at: q.at,
             len: q.len,
-        })
-        .collect();
+        });
+    }
+    COALESCED[0].fetch_add(queued.len() as u64, Ordering::Relaxed);
+    COALESCED[1].fetch_add(copies.len() as u64, Ordering::Relaxed);
     host.copy_send(number, &copies);
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
