@@ -11136,36 +11136,12 @@ impl Batch {
             let me = std::thread::current().id();
             let times = std::sync::Arc::new([const { std::sync::atomic::AtomicU64::new(0) }; 3]);
             let n = self.refreshes.len() as u64;
-            // A world submission can bring thousands of small copies. Giving
-            // every copy its own boxed job takes the queue lock and completion
-            // lock thousands of times. Keep dynamic scheduling, but let each
-            // job process a short run of independent copies.
-            let group_size = if n >= 256 { 16 } else { 1 };
-            let mut jobs: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(n.div_ceil(group_size) as usize);
-            let mut group = Vec::with_capacity(group_size as usize);
-            for gathered in self.refreshes.drain(..) {
-                group.push(gathered);
-                if group.len() == group_size as usize {
-                    let batch = std::mem::replace(&mut group, Vec::with_capacity(group_size as usize));
+            let jobs: Vec<Box<dyn FnOnce() + Send>> = self
+                .refreshes
+                .drain(..)
+                .map(|gathered| {
                     let times = times.clone();
-                    jobs.push(Box::new(move || {
-                        for gathered in batch {
-                            let at = std::time::Instant::now();
-                            Self::update(gathered);
-                            let us = at.elapsed().as_micros() as u64;
-                            times[0].fetch_add(us, Ordering::Relaxed);
-                            times[1].fetch_max(us, Ordering::Relaxed);
-                            if std::thread::current().id() == me {
-                                times[2].fetch_add(us, Ordering::Relaxed);
-                            }
-                        }
-                    }));
-                }
-            }
-            if !group.is_empty() {
-                let times = times.clone();
-                jobs.push(Box::new(move || {
-                    for gathered in group {
+                    Box::new(move || {
                         let at = std::time::Instant::now();
                         Self::update(gathered);
                         let us = at.elapsed().as_micros() as u64;
@@ -11174,9 +11150,9 @@ impl Batch {
                         if std::thread::current().id() == me {
                             times[2].fetch_add(us, Ordering::Relaxed);
                         }
-                    }
-                }));
-            }
+                    }) as Box<dyn FnOnce() + Send>
+                })
+                .collect();
             crate::shadow::wide_run(jobs);
             let wall = started.elapsed().as_micros() as u64;
             for (i, v) in [1, wall, n, times[0].load(Ordering::Relaxed), times[1].load(Ordering::Relaxed), times[2].load(Ordering::Relaxed)]
