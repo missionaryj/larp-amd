@@ -13,10 +13,14 @@
 //! A reader of the trace finds the frames by "the title's present".
 
 use std::cell::RefCell;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 use larp_tracy::Zone;
 
 /// A place or stage that has a zone.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
+#[repr(usize)]
 pub(crate) enum Place {
     // `Host::submit`, stage by stage.
     /// Waiting for the submission lock.
@@ -87,6 +91,92 @@ pub(crate) enum Kind {
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
+    /// An opt-in, low-volume stage timer for machines without Tracy.
+    static TIMED: RefCell<Vec<Timed>> = const { RefCell::new(Vec::new()) };
+}
+
+struct Timed {
+    stage: Option<Place>,
+    since: Instant,
+}
+
+const PLACES: usize = Place::FrameWait as usize + 1;
+const NAMES: [&str; PLACES] = [
+    "lock", "plan", "blocked", "sweep", "begin", "ask_once", "steps",
+    "preludes", "flush", "snapshots", "pieces_send", "texture_send",
+    "small_send", "card_before", "execute", "after", "sync", "queue",
+    "join", "most", "land", "release", "present", "signal", "wait",
+    "frame_wait",
+];
+static ELAPSED_US: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
+static CALLS: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
+
+fn timed_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUST_SUBMIT_PROFILE").is_some())
+}
+
+fn count(stage: Place, elapsed: std::time::Duration) {
+    ELAPSED_US[stage as usize].fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+    CALLS[stage as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+fn timed_enter(stage: Option<Place>) {
+    if !timed_on() { return; }
+    TIMED.with(|stack| {
+        let mut stack = stack.borrow_mut();
+        let now = Instant::now();
+        if let Some(parent) = stack.last_mut()
+            && let Some(place) = parent.stage
+        {
+            count(place, now.duration_since(parent.since));
+        }
+        stack.push(Timed { stage, since: now });
+    });
+}
+
+fn timed_to(stage: Place) {
+    if !timed_on() { return; }
+    TIMED.with(|stack| {
+        let mut stack = stack.borrow_mut();
+        if let Some(current) = stack.last_mut() {
+            let now = Instant::now();
+            if let Some(place) = current.stage {
+                count(place, now.duration_since(current.since));
+            }
+            current.stage = Some(stage);
+            current.since = now;
+        }
+    });
+}
+
+fn timed_leave() {
+    if !timed_on() { return; }
+    TIMED.with(|stack| {
+        let mut stack = stack.borrow_mut();
+        let now = Instant::now();
+        if let Some(current) = stack.pop() {
+            if let Some(place) = current.stage {
+                count(place, now.duration_since(current.since));
+            }
+        }
+        if let Some(parent) = stack.last_mut() { parent.since = now; }
+    });
+}
+
+/// The busiest submission stages since the previous report.
+pub(crate) fn report() {
+    if !timed_on() { return; }
+    let mut rows: Vec<(u64, u64, usize)> = (0..PLACES)
+        .filter_map(|i| {
+            let us = ELAPSED_US[i].swap(0, Ordering::Relaxed);
+            let calls = CALLS[i].swap(0, Ordering::Relaxed);
+            (us > 0).then_some((us, calls, i))
+        })
+        .collect();
+    rows.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    tracing::info!("submission stages over the last five seconds (place: ms, calls): {}",
+        rows.iter().take(12).map(|(us, calls, i)| format!("{}: {:.1}, {calls}", NAMES[*i], *us as f64 / 1000.0)).collect::<Vec<_>>().join("; "));
 }
 
 fn of(place: Place) -> Zone {
@@ -129,30 +219,34 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    timed: bool,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
+    timed_enter(Some(place));
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, timed: true };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, timed: true }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    timed_enter(Some(Place::Lock));
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, timed: true };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, timed: true }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if self.timed { timed_leave(); }
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +261,7 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    timed_to(place);
     if !larp_tracy::ON {
         return;
     }
