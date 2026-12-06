@@ -208,6 +208,46 @@ fn copy_send_profile() -> bool {
     *ON.get_or_init(|| std::env::var_os("RUST_SUBMIT_PROFILE").is_some())
 }
 
+/// Captures a small set of real copy-planner inputs for offline benchmarks.
+/// Buffer pointers are converted to ordinal IDs before anything is written.
+fn copy_trace(places: &[(usize, u64, u64)]) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("RUST_COPY_TRACE").is_some()) || places.len() < 100 {
+        return;
+    }
+    static ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !ACTIVE.load(Ordering::Relaxed) {
+        if !std::path::Path::new("capture-copy-trace.flag").exists() { return; }
+        ACTIVE.store(true, Ordering::Relaxed);
+    }
+    static BATCHES: Mutex<Vec<Vec<(usize, u64, u64)>>> = Mutex::new(Vec::new());
+    let mut batches = BATCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if batches.len() >= 64 { return; }
+    batches.push(places.to_vec());
+    if batches.len() == 64 {
+        let captured = std::mem::take(&mut *batches);
+        std::thread::spawn(move || {
+            let mut ids: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+            let mut csv = String::from("batch,buffer,offset,length\n");
+            for (batch, copies) in captured.iter().enumerate() {
+                for &(buffer, at, len) in copies {
+                    let next = ids.len();
+                    let id = *ids.entry(buffer).or_insert(next);
+                    use std::fmt::Write;
+                    let _ = writeln!(csv, "{batch},{id},{at},{len}");
+                }
+            }
+            let path = "copy-trace.csv";
+            match std::fs::write(path, csv) {
+                Ok(()) => tracing::info!(path, batches = captured.len(), "copy planner trace written"),
+                Err(error) => tracing::warn!(%error, path, "copy planner trace could not be written"),
+            }
+        });
+        // A nonempty sentinel prevents another capture after the move.
+        batches.resize_with(64, Vec::new);
+    }
+}
+
 /// What a copy on the copy queue carries (for the counts only).
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -6195,6 +6235,9 @@ impl Host {
         }
         let profiled = copy_send_profile().then(std::time::Instant::now);
         let places: Vec<(usize, u64, u64)> = copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)).collect();
+        if copies[0].class as usize == CopyClass::Heap as usize {
+            copy_trace(&places);
+        }
         let runs = copy_runs(&places);
         if let Some(started) = profiled {
             COPY_SEND_US[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
