@@ -8810,12 +8810,14 @@ impl Host {
         if crate::shadow::owned_sends_waiting() {
             self.small_send(this_submission);
         }
+        crate::submitzones::to(crate::submitzones::Place::HeapFeedSend);
         // The fed heap's copies (`crate::heapfeed`), whichever threads
         // queued them: to the copy queue, and this submission's lists behind
         // them where they are sent ([`Host::behind_copies`]).
         if crate::heapfeed::queued() {
             crate::heapfeed::send(self, this_submission);
         }
+        crate::submitzones::to(crate::submitzones::Place::SparseSend);
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.

@@ -46,6 +46,8 @@ pub(crate) enum Place {
     PiecesSend,
     TextureSend,
     SmallSend,
+    HeapFeedSend,
+    SparseSend,
     CardBefore,
     /// The host's `ExecuteCommandLists` of the lists, its `Signal`, the
     /// card clock's signal.
@@ -104,7 +106,7 @@ const PLACES: usize = Place::FrameWait as usize + 1;
 const NAMES: [&str; PLACES] = [
     "lock", "plan", "blocked", "sweep", "begin", "ask_once", "steps",
     "preludes", "flush", "snapshots", "pieces_send", "texture_send",
-    "small_send", "card_before", "execute", "after", "sync", "queue",
+    "small_send", "heapfeed_send", "sparse_send", "card_before", "execute", "after", "sync", "queue",
     "join", "most", "land", "release", "present", "signal", "wait",
     "frame_wait",
 ];
@@ -198,6 +200,8 @@ fn of(place: Place) -> Zone {
         Place::PiecesSend => at!("submit: pieces_send"),
         Place::TextureSend => at!("submit: texture_send"),
         Place::SmallSend => at!("submit: small_send"),
+        Place::HeapFeedSend => at!("submit: heapfeed_send"),
+        Place::SparseSend => at!("submit: sparse_send"),
         Place::CardBefore => at!("submit: card_before"),
         Place::Execute => at!("submit: execute and signal"),
         Place::After => at!("submit: after the send"),
