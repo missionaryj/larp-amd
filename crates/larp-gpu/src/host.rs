@@ -313,7 +313,7 @@ impl Spans {
 
 #[cfg(test)]
 mod span_tests {
-    use super::Spans;
+    use super::{Spans, copy_runs};
 
     #[test]
     fn insertion_joins_every_newly_reached_span() {
@@ -326,6 +326,28 @@ mod span_tests {
         assert!(spans.covers(10, 60));
         assert_eq!(spans.0.len(), 1);
         assert!(!spans.meets(60, 70));
+    }
+
+    #[test]
+    #[ignore = "requires RUST_COPY_TRACE_FILE from a gameplay capture"]
+    fn replay_captured_copy_batches() {
+        let path = std::env::var("RUST_COPY_TRACE_FILE").expect("trace CSV path");
+        let trace = std::fs::read_to_string(path).expect("read trace");
+        let mut batches: Vec<Vec<(usize, u64, u64)>> = Vec::new();
+        for line in trace.lines().skip(1) {
+            let fields: Vec<_> = line.split(',').collect();
+            assert_eq!(fields.len(), 4);
+            let batch: usize = fields[0].parse().unwrap();
+            if batches.len() <= batch { batches.resize_with(batch + 1, Vec::new); }
+            batches[batch].push((fields[1].parse().unwrap(), fields[2].parse().unwrap(), fields[3].parse().unwrap()));
+        }
+        let copies: usize = batches.iter().map(Vec::len).sum();
+        let aligned_64: usize = batches.iter().flatten().filter(|(_, at, len)| at % 64 == 0 && len % 64 == 0).count();
+        let started = std::time::Instant::now();
+        let mut runs = 0;
+        for batch in &batches { runs += copy_runs(batch).len(); }
+        println!("{} batches, {} copies, {} with 64-byte aligned offset and length, {} runs, {:?} planner time",
+            batches.len(), copies, aligned_64, runs, started.elapsed());
     }
 }
 

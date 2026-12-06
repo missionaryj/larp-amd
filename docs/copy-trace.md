@@ -9,3 +9,7 @@ no pointers, game files, or byte contents.
 
 The trace is for offline planner benchmarks. Capturing adds allocation and
 should remain off during FPS comparisons.
+
+Set `RUST_COPY_TRACE_FILE` to the CSV path and run the ignored
+`replay_captured_copy_batches` unit test to see batch sizes, alignment, run
+counts, and planner time on the captured workload.
