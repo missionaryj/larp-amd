@@ -239,9 +239,11 @@ pub(crate) struct CopyUp {
 
 /// Disjoint ranges `[from, to)` of one buffer by their start, those that
 /// touch joined.
+#[cfg(test)]
 #[derive(Default)]
 struct Spans(std::collections::BTreeMap<u64, u64>);
 
+#[cfg(test)]
 impl Spans {
     /// Whether one range holds all of `[from, to)`.
     fn covers(&self, from: u64, to: u64) -> bool {
@@ -273,7 +275,7 @@ impl Spans {
 
 #[cfg(test)]
 mod span_tests {
-    use super::Spans;
+    use super::{Spans, copy_runs, copy_runs_reference};
 
     #[test]
     fn insertion_joins_every_newly_reached_span() {
@@ -287,6 +289,39 @@ mod span_tests {
         assert_eq!(spans.0.len(), 1);
         assert!(!spans.meets(60, 70));
     }
+
+    #[test]
+    fn copy_planner_matches_reference_across_overlaps_and_buffers() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for count in 1..=256 {
+            let copies: Vec<_> = (0..count)
+                .map(|_| ((random() % 4) as usize, random() % 512, random() % 64 + 1))
+                .collect();
+            assert_eq!(copy_runs(&copies), copy_runs_reference(&copies), "{count} copies");
+        }
+    }
+
+    #[test]
+    #[ignore = "manual planner timing on a large synthetic upload batch"]
+    fn large_copy_planner_timing() {
+        let copies: Vec<_> = (0..8_000u64)
+            .map(|i| (1usize, (i * 7919 % 12_000) * 64, 128 + (i % 8) * 64))
+            .collect();
+        let started = std::time::Instant::now();
+        let old = copy_runs_reference(&copies);
+        let old_time = started.elapsed();
+        let started = std::time::Instant::now();
+        let new = copy_runs(&copies);
+        let new_time = started.elapsed();
+        assert_eq!(new, old);
+        println!("8000 copies: reference {old_time:?}, compact range index {new_time:?}");
+    }
 }
 
 /// The copies `copies` (the buffer each writes, as its interface pointer;
@@ -296,7 +331,8 @@ mod span_tests {
 /// own: no two alias). A copy all of whose bytes later copies write is left
 /// out (those hold later bytes); a copy that writes a byte an earlier copy
 /// of the run writes begins the next run, which the queue runs after it.
-fn copy_runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
+#[cfg(test)]
+fn copy_runs_reference(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
     let mut later: std::collections::HashMap<usize, Spans> = std::collections::HashMap::new();
     let mut kept = vec![false; copies.len()];
     for (i, &(to, at, len)) in copies.iter().enumerate().rev() {
@@ -317,6 +353,101 @@ fn copy_runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
         if let Some(last) = runs.last_mut() {
             last.push(i);
         }
+    }
+    runs
+}
+
+/// Union of compressed destination intervals. Marking and querying a range
+/// take logarithmic time without a node allocation for every uploaded copy.
+struct CopyRanges {
+    full: Vec<bool>,
+    segments: usize,
+}
+
+impl CopyRanges {
+    fn new(segments: usize) -> Self {
+        Self { full: vec![false; segments.saturating_mul(4).max(1)], segments }
+    }
+
+    fn clear(&mut self) {
+        self.full.fill(false);
+    }
+
+    fn mark(&mut self, from: usize, to: usize) {
+        self.mark_at(1, 0, self.segments, from, to);
+    }
+
+    fn mark_at(&mut self, node: usize, low: usize, high: usize, from: usize, to: usize) {
+        if from >= high || to <= low || self.full[node] { return; }
+        if from <= low && high <= to {
+            self.full[node] = true;
+            return;
+        }
+        let middle = low + (high - low) / 2;
+        self.mark_at(node * 2, low, middle, from, to);
+        self.mark_at(node * 2 + 1, middle, high, from, to);
+        self.full[node] = self.full[node * 2] && self.full[node * 2 + 1];
+    }
+
+    fn covers(&self, from: usize, to: usize) -> bool {
+        self.covers_at(1, 0, self.segments, from, to)
+    }
+
+    fn covers_at(&self, node: usize, low: usize, high: usize, from: usize, to: usize) -> bool {
+        if from >= high || to <= low || self.full[node] { return true; }
+        if high - low <= 1 { return false; }
+        let middle = low + (high - low) / 2;
+        self.covers_at(node * 2, low, middle, from, to)
+            && self.covers_at(node * 2 + 1, middle, high, from, to)
+    }
+
+    fn meets(&self, from: usize, to: usize) -> bool {
+        self.meets_at(1, 0, self.segments, from, to)
+    }
+
+    fn meets_at(&self, node: usize, low: usize, high: usize, from: usize, to: usize) -> bool {
+        if from >= high || to <= low { return false; }
+        if self.full[node] { return true; }
+        if high - low <= 1 { return false; }
+        let middle = low + (high - low) / 2;
+        self.meets_at(node * 2, low, middle, from, to)
+            || self.meets_at(node * 2 + 1, middle, high, from, to)
+    }
+}
+
+fn copy_runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
+    if copies.is_empty() { return Vec::new(); }
+    // A destination is part of the coordinate: equal offsets of different
+    // buffers must never cover or overlap one another.
+    let mut endpoints = Vec::with_capacity(copies.len() * 2);
+    for &(buffer, at, len) in copies {
+        endpoints.push((buffer, at));
+        endpoints.push((buffer, at + len));
+    }
+    endpoints.sort_unstable();
+    endpoints.dedup();
+    let spans: Vec<(usize, usize)> = copies.iter().map(|&(buffer, at, len)| {
+        (endpoints.binary_search(&(buffer, at)).unwrap(),
+         endpoints.binary_search(&(buffer, at + len)).unwrap())
+    }).collect();
+    let mut covered = CopyRanges::new(endpoints.len() - 1);
+    let mut kept = vec![false; copies.len()];
+    for (i, &(from, to)) in spans.iter().enumerate().rev() {
+        if !covered.covers(from, to) {
+            kept[i] = true;
+            covered.mark(from, to);
+        }
+    }
+    covered.clear();
+    let mut runs: Vec<Vec<usize>> = Vec::new();
+    for (i, &(from, to)) in spans.iter().enumerate() {
+        if !kept[i] { continue; }
+        if runs.is_empty() || covered.meets(from, to) {
+            runs.push(Vec::new());
+            covered.clear();
+        }
+        covered.mark(from, to);
+        runs.last_mut().unwrap().push(i);
     }
     runs
 }
