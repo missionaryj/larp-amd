@@ -202,6 +202,8 @@ const COPY_SIGNAL_COUNT: usize = 2 * COPY_CLASSES + 1;
 /// `copy_send`, both in microseconds since the last frame line.
 static COPY_SEND_US: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static COPY_PAGE_PLANS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 fn copy_send_profile() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -273,7 +275,7 @@ impl Spans {
 
 #[cfg(test)]
 mod span_tests {
-    use super::Spans;
+    use super::{Spans, copy_runs, copy_runs_tree};
 
     #[test]
     fn insertion_joins_every_newly_reached_span() {
@@ -287,6 +289,40 @@ mod span_tests {
         assert_eq!(spans.0.len(), 1);
         assert!(!spans.meets(60, 70));
     }
+
+
+    #[test]
+    fn page_planner_preserves_runs_across_page_edges() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for count in 1..=512 {
+            let copies: Vec<_> = (0..count)
+                .map(|_| ((random() % 4) as usize, random() % 12_288, random() % 8192 + 1))
+                .collect();
+            assert_eq!(copy_runs(&copies), copy_runs_tree(&copies), "{count} copies");
+        }
+    }
+
+    #[test]
+    #[ignore = "manual planner timing on a large synthetic upload batch"]
+    fn page_planner_timing() {
+        let copies: Vec<_> = (0..8_000u64)
+            .map(|i| (1usize, (i * 7919 % 12_000) * 64, 128 + (i % 8) * 64))
+            .collect();
+        let started = std::time::Instant::now();
+        let old = copy_runs_tree(&copies);
+        let old_time = started.elapsed();
+        let started = std::time::Instant::now();
+        let new = copy_runs(&copies);
+        let new_time = started.elapsed();
+        assert_eq!(new, old);
+        println!("8000 copies: tree {old_time:?}, sparse page map {new_time:?}");
+    }
 }
 
 /// The copies `copies` (the buffer each writes, as its interface pointer;
@@ -296,7 +332,7 @@ mod span_tests {
 /// own: no two alias). A copy all of whose bytes later copies write is left
 /// out (those hold later bytes); a copy that writes a byte an earlier copy
 /// of the run writes begins the next run, which the queue runs after it.
-fn copy_runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
+fn copy_runs_tree(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
     let mut later: std::collections::HashMap<usize, Spans> = std::collections::HashMap::new();
     let mut kept = vec![false; copies.len()];
     for (i, &(to, at, len)) in copies.iter().enumerate().rev() {
@@ -321,6 +357,115 @@ fn copy_runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
     runs
 }
 
+/// Exact byte coverage of one 4 KiB destination page. The forward pass's
+/// marks use a generation so a new copy run does not clear every old page.
+#[derive(Clone)]
+struct CopyPage {
+    later: [u64; 64],
+    run: [u64; 64],
+    generation: u64,
+}
+
+impl Default for CopyPage {
+    fn default() -> Self {
+        Self { later: [0; 64], run: [0; 64], generation: 0 }
+    }
+}
+
+/// A byte interval inside a page as word index and bit mask.
+fn page_words(from: usize, to: usize, mut visit: impl FnMut(usize, u64)) {
+    for word in from / 64..to.div_ceil(64) {
+        let low = from.saturating_sub(word * 64).min(64);
+        let high = to.saturating_sub(word * 64).min(64);
+        let mask = (u64::MAX << low) & (u64::MAX >> (64 - high));
+        visit(word, mask);
+    }
+}
+
+/// The copy queue's ordered runs. Most gameplay uploads are small and touch
+/// only a few pages; page masks avoid thousands of tree-node allocations.
+/// Large copies keep the original interval-tree planner.
+fn copy_runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
+    const PAGE: u64 = 4096;
+    const MAX_PAGES: u64 = 32_768;
+    const MAX_COPY: u64 = 1 << 20;
+    let mut touched = 0u64;
+    for &(_, at, len) in copies {
+        if len == 0 || len > MAX_COPY || at.checked_add(len).is_none() {
+            COPY_PAGE_PLANS[1].fetch_add(1, Ordering::Relaxed);
+            return copy_runs_tree(copies);
+        }
+        touched = touched.saturating_add((at % PAGE + len).div_ceil(PAGE));
+        if touched > MAX_PAGES {
+            COPY_PAGE_PLANS[1].fetch_add(1, Ordering::Relaxed);
+            return copy_runs_tree(copies);
+        }
+    }
+    COPY_PAGE_PLANS[0].fetch_add(1, Ordering::Relaxed);
+    let mut index: std::collections::HashMap<(usize, u64), usize> = std::collections::HashMap::new();
+    let mut pages: Vec<CopyPage> = Vec::new();
+    let mut kept = vec![false; copies.len()];
+    for (i, &(buffer, at, len)) in copies.iter().enumerate().rev() {
+        let end = at + len;
+        let mut pos = at;
+        let mut uncovered = false;
+        while pos < end {
+            let number = pos / PAGE;
+            let to = end.min((number + 1) * PAGE);
+            let slot = *index.entry((buffer, number)).or_insert_with(|| {
+                pages.push(CopyPage::default());
+                pages.len() - 1
+            });
+            let page = &mut pages[slot];
+            page_words((pos % PAGE) as usize, (to - number * PAGE) as usize, |word, mask| {
+                uncovered |= page.later[word] & mask != mask;
+                page.later[word] |= mask;
+            });
+            pos = to;
+        }
+        kept[i] = uncovered;
+    }
+    let mut runs: Vec<Vec<usize>> = Vec::new();
+    let mut generation = 1u64;
+    for (i, &(buffer, at, len)) in copies.iter().enumerate() {
+        if !kept[i] { continue; }
+        let end = at + len;
+        let mut pos = at;
+        let mut overlaps = false;
+        while pos < end && !overlaps {
+            let number = pos / PAGE;
+            let to = end.min((number + 1) * PAGE);
+            let page = &pages[index[&(buffer, number)]];
+            if page.generation == generation {
+                page_words((pos % PAGE) as usize, (to - number * PAGE) as usize, |word, mask| {
+                    overlaps |= page.run[word] & mask != 0;
+                });
+            }
+            pos = to;
+        }
+        if runs.is_empty() || overlaps {
+            runs.push(Vec::new());
+            generation += 1;
+        }
+        let mut pos = at;
+        while pos < end {
+            let number = pos / PAGE;
+            let to = end.min((number + 1) * PAGE);
+            let page = &mut pages[index[&(buffer, number)]];
+            if page.generation != generation {
+                page.run.fill(0);
+                page.generation = generation;
+            }
+            page_words((pos % PAGE) as usize, (to - number * PAGE) as usize, |word, mask| {
+                page.run[word] |= mask;
+            });
+            pos = to;
+        }
+        runs.last_mut().unwrap().push(i);
+    }
+    runs
+}
+
 /// The report's line of the copy queue, per frame: copies and
 /// megabytes by [`CopyClass`], lists and fence signals, and the host
 /// submissions put behind it ([`Host::behind_copies`]) with those it had
@@ -337,8 +482,9 @@ pub(crate) fn copy_line(frames: f64) {
     let [h, o, t, w] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces].map(class);
     if copy_send_profile() {
         let [plan, total] = COPY_SEND_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames);
-        tracing::info!("copy queue per frame: heap {:.1} copies {:.2} MB; {:.1} lists; plan {:.2} ms, total {:.2} ms",
-            h.0, h.1, n(c[COPY_LIST_COUNT]), plan, total);
+        let [page, tree] = COPY_PAGE_PLANS.each_ref().map(|c| n(c.swap(0, Ordering::Relaxed)));
+        tracing::info!("copy queue per frame: heap {:.1} copies {:.2} MB; {:.1} lists; plan {:.2} ms, total {:.2} ms; planners: {:.1} page, {:.1} tree fallback",
+            h.0, h.1, n(c[COPY_LIST_COUNT]), plan, total, page, tree);
     }
     tracing::debug!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
